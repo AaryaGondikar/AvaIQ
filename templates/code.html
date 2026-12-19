@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Practice app: code runner</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; }
+    textarea, pre { width: 100%; box-sizing: border-box; font-family: monospace; font-size: 14px; }
+    textarea, pre { padding: .75rem; border: 1px solid #bbb; border-radius: 6px; }
+    pre { white-space: pre-wrap; min-height: 4rem; }
+    button, select { font-size: 1rem; padding: .4rem .9rem; }
+  </style>
+</head>
+<body>
+  <p><a href="/">Back to quiz</a></p>
+  <h1>Code runner</h1>
+  <p>
+    <select id="language">
+      <option value="cpp">C++</option>
+      <option value="python">Python</option>
+    </select>
+    <button id="run">Run</button>
+  </p>
+  <textarea id="code" rows="14" spellcheck="false"></textarea>
+  <p>Input (stdin)</p>
+  <textarea id="stdin" rows="3"></textarea>
+  <p>Output</p>
+  <pre id="output"></pre>
+
+  <script>
+    const samples = {
+      cpp: '#include <iostream>\n\nint main() {\n    std::cout << "Hello, world!" << std::endl;\n}\n',
+      python: 'print("Hello, world!")\n'
+    };
+    const $ = id => document.getElementById(id);
+    $('code').value = samples.cpp;
+    $('language').onchange = () => { $('code').value = samples[$('language').value]; };
+
+    $('run').onclick = async () => {
+      $('run').disabled = true;
+      $('output').textContent = 'Running...';
+      try {
+        const response = await fetch('/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            language: $('language').value,
+            code: $('code').value,
+            stdin: $('stdin').value
+          })
+        });
+        const r = await response.json();
+        $('output').textContent = r.error
+          ? r.error
+          : `[${r.status}]\n${r.stdout}${r.stderr}`;
+      } catch (err) {
+        $('output').textContent = 'Request failed: ' + err.message;
+      } finally {
+        $('run').disabled = false;
+      }
+    };
+  </script>
+</body>
+</html>
