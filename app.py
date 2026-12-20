@@ -11,12 +11,14 @@ from flask import Flask, jsonify, render_template, request  # noqa: E402
 import db  # noqa: E402
 from gemini_client import AIError  # noqa: E402
 from piston_client import LANGUAGES, SandboxError, run_code  # noqa: E402
-from questions import generate_mcqs, generate_written, grade_written  # noqa: E402
+from judge import run_tests  # noqa: E402
+from questions import code_review, generate_code, generate_mcqs, generate_written, grade_written  # noqa: E402
 
 MAX_CODE_CHARS = 20_000
 MAX_TOPICS = 5
 DIFFICULTIES = {"easy", "medium", "hard"}
-FORMATS = {"mcq", "written"}
+FORMATS = {"mcq", "written", "code"}
+MAX_CODE_QUESTIONS = 5
 MIN_ANSWER_CHARS = 10
 MAX_ANSWER_CHARS = 2000
 
@@ -75,7 +77,10 @@ def generate():
 
     fmt = data.get("format", "mcq")
     if fmt not in FORMATS:
-        return jsonify(error="Format must be mcq or written."), 400
+        return jsonify(error="Format must be mcq, written or code."), 400
+
+    if fmt == "code" and count > MAX_CODE_QUESTIONS:
+        return jsonify(error=f"Choose between 1 and {MAX_CODE_QUESTIONS} code questions."), 400
 
     # Split the total across topics, one AI call per topic.
     base, extra = divmod(count, len(topics))
@@ -88,9 +93,9 @@ def generate():
             if share == 0:
                 continue
             try:
-                make = generate_mcqs if fmt == "mcq" else generate_written
+                make = {"mcq": generate_mcqs, "written": generate_written, "code": generate_code}[fmt]
                 generated = make(topic, difficulty, share)
-            except AIError as exc:
+            except (AIError, SandboxError) as exc:
                 warnings.append(str(exc))
                 continue
             with conn:
@@ -100,9 +105,13 @@ def generate():
                     if fmt == "mcq":
                         qid = db.save_mcq(conn, topic_id, difficulty, q)
                         quiz.append({"id": qid, "topic": topic, "type": "mcq", "prompt": q["prompt"], "options": q["options"]})
-                    else:
+                    elif fmt == "written":
                         qid = db.save_written(conn, topic_id, difficulty, q)
                         quiz.append({"id": qid, "topic": topic, "type": "written", "prompt": q["prompt"]})
+                    else:
+                        qid = db.save_code(conn, topic_id, difficulty, q)
+                        quiz.append({"id": qid, "topic": topic, "type": "code", "prompt": q["prompt"],
+                                     "examples": q["tests"][:2]})  # the other tests stay hidden
             if len(generated) < share:
                 warnings.append(f'Only {len(generated)} of {share} questions for "{topic}" were usable.')
     finally:
@@ -174,6 +183,78 @@ def grade():
         ]
         return jsonify(score=result["score"], points=points, feedback=result["feedback"],
                        model_answer=key["model_answer"])
+    finally:
+        conn.close()
+
+
+def parse_submission(data):
+    """Shared checks for /submit and /code_feedback. Returns (qid, lang, code, error)."""
+    if not isinstance(data, dict):
+        return None, None, None, "Send a JSON object."
+    qid, lang, code = data.get("question_id"), data.get("language"), data.get("code")
+    if isinstance(qid, bool) or not isinstance(qid, int):
+        return None, None, None, "Invalid question."
+    if not isinstance(lang, str) or lang not in LANGUAGES:
+        return None, None, None, "Unsupported language."
+    if not isinstance(code, str) or not code.strip() or len(code) > MAX_CODE_CHARS:
+        return None, None, None, "Write some code first (at most 20000 characters)."
+    return qid, lang, code, None
+
+
+@app.post("/submit")
+def submit():
+    qid, lang, code, error = parse_submission(request.get_json(silent=True))
+    if error:
+        return jsonify(error=error), 400
+
+    conn = db.connect()
+    try:
+        question = db.get_question(conn, qid)
+        if question is None or question["type"] != "code":
+            return jsonify(error="Question not found."), 404
+        tests = db.get_tests(conn, qid)
+        try:
+            outcome = run_tests(lang, code, tests)
+        except SandboxError as exc:
+            return jsonify(error=str(exc)), 502
+
+        results = []
+        for number, (test, got) in enumerate(zip(tests, outcome["results"]), start=1):
+            item = {"index": number, "hidden": bool(test["hidden"]), "verdict": got["verdict"]}
+            if not test["hidden"]:  # hidden tests never show their input or expected output
+                item.update(input=test["input"], expected_output=test["expected_output"],
+                            got=got["stdout"], stderr=got["stderr"])
+            results.append(item)
+        passed = sum(r["verdict"] == "passed" for r in results)
+        score = passed / len(tests)
+        summary = "Compile error" if outcome["compile_error"] else f"Passed {passed} of {len(tests)} tests"
+        with conn:
+            db.record_attempt(conn, qid, code, score, summary)
+        return jsonify(score=score, passed=passed, total=len(tests), compile_error=outcome["compile_error"],
+                       results=results, reference_solution=json.loads(question["answer"])["solution"])
+    finally:
+        conn.close()
+
+
+@app.post("/code_feedback")
+def code_feedback():
+    data = request.get_json(silent=True)
+    qid, lang, code, error = parse_submission(data)
+    if error:
+        return jsonify(error=error), 400
+    outcome = data.get("outcome", "")
+    if not isinstance(outcome, str):
+        return jsonify(error="Invalid outcome."), 400
+
+    conn = db.connect()
+    try:
+        question = db.get_question(conn, qid)
+        if question is None or question["type"] != "code":
+            return jsonify(error="Question not found."), 404
+        try:
+            return jsonify(feedback=code_review(question["prompt"], lang, code, outcome))
+        except AIError as exc:
+            return jsonify(error=str(exc)), 502
     finally:
         conn.close()
 

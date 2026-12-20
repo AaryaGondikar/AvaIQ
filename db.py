@@ -79,6 +79,24 @@ def save_written(conn, topic_id, difficulty, q):
     ).lastrowid
 
 
+def save_code(conn, topic_id, difficulty, q):
+    """The first two tests are shown to the student as examples. The rest stay hidden."""
+    qid = conn.execute(
+        "INSERT INTO questions (topic_id, type, difficulty, prompt, answer) VALUES (?, 'code', ?, ?, ?)",
+        (topic_id, difficulty, q["prompt"], json.dumps({"solution": q["solution"]})),
+    ).lastrowid
+    for i, t in enumerate(q["tests"]):
+        conn.execute(
+            "INSERT INTO test_cases (question_id, input, expected_output, hidden) VALUES (?, ?, ?, ?)",
+            (qid, t["input"], t["expected_output"], 0 if i < 2 else 1),
+        )
+    return qid
+
+
+def get_tests(conn, question_id):
+    return conn.execute("SELECT * FROM test_cases WHERE question_id = ? ORDER BY id", (question_id,)).fetchall()
+
+
 def get_question(conn, question_id):
     return conn.execute("SELECT * FROM questions WHERE id = ?", (question_id,)).fetchone()
 

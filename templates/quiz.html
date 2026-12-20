@@ -12,6 +12,8 @@
     .met { color: #2a7a2a; }
     .missed { color: #b22; }
     ul.points { padding-left: 1.2rem; }
+    pre { background: #f4f4f4; padding: .6rem; border-radius: 6px; white-space: pre-wrap; overflow-x: auto; font-size: 13px; }
+    .editor { font-family: monospace; font-size: 14px; }
     button { font: inherit; padding: .5rem 1rem; cursor: pointer; }
     .option { display: block; width: 100%; text-align: left; margin: .5rem 0; border: 1px solid #bbb; border-radius: 6px; background: #fff; }
     .option.correct { background: #d8f5d8; border-color: #3a9a3a; }
@@ -40,6 +42,7 @@
       <select id="format">
         <option value="mcq" selected>Multiple choice</option>
         <option value="written">Written answer</option>
+        <option value="code">Code question (max 5, needs Docker running)</option>
       </select>
       Questions
       <input id="count" type="number" min="1" max="15" value="5" style="width:4rem">
@@ -124,6 +127,8 @@
         submit.textContent = 'Submit answer';
         submit.onclick = () => submitWritten(area, submit);
         box.append(area, submit);
+      } else if (q.type === 'code') {
+        renderCode(q, box);
       } else {
         q.options.forEach((text, i) => {
           const button = document.createElement('button');
@@ -187,6 +192,138 @@
         area.disabled = false;
         $('feedback').textContent = err.message;
       }
+    }
+
+    const starters = {
+      cpp: '#include <iostream>\nusing namespace std;\n\nint main() {\n    // read with cin, write with cout\n    return 0;\n}\n',
+      python: '# read with input(), write with print()\n'
+    };
+    const verdictText = {
+      passed: 'passed', wrong_answer: 'wrong answer', runtime_error: 'runtime error',
+      limit_exceeded: 'time or memory limit exceeded'
+    };
+
+    function renderCode(q, box) {
+      addNode(box, 'p', 'Read from standard input and write to standard output. Some tests are hidden.', 'muted');
+      q.examples.forEach((ex, i) => {
+        addNode(box, 'p', `Example ${i + 1} input:`, 'muted');
+        addNode(box, 'pre', ex.input);
+        addNode(box, 'p', 'Expected output:', 'muted');
+        addNode(box, 'pre', ex.expected_output);
+      });
+
+      const lang = document.createElement('select');
+      [['cpp', 'C++'], ['python', 'Python']].forEach(([value, label]) => {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        lang.appendChild(option);
+      });
+      const editor = document.createElement('textarea');
+      editor.className = 'editor';
+      editor.rows = 14;
+      editor.spellcheck = false;
+      editor.value = starters.cpp;
+      let current = 'cpp';
+      lang.onchange = () => {
+        if (editor.value === starters[current]) editor.value = starters[lang.value];
+        current = lang.value;
+      };
+      editor.onkeydown = e => {
+        if (e.key === 'Tab') {
+          e.preventDefault();
+          editor.setRangeText('    ', editor.selectionStart, editor.selectionEnd, 'end');
+        }
+      };
+      const stdin = document.createElement('textarea');
+      stdin.rows = 3;
+      stdin.className = 'editor';
+      stdin.placeholder = 'Test input for the Run button (optional)';
+      const output = document.createElement('pre');
+      const run = document.createElement('button');
+      run.textContent = 'Run';
+      const submit = document.createElement('button');
+      submit.textContent = 'Submit for marking';
+      submit.style.marginLeft = '.5rem';
+
+      run.onclick = async () => {
+        run.disabled = true;
+        output.textContent = 'Running...';
+        try {
+          const r = await post('/run', { language: lang.value, code: editor.value, stdin: stdin.value });
+          output.textContent = `[${r.status}]\n${r.stdout}${r.stderr}`;
+        } catch (err) {
+          output.textContent = err.message;
+        } finally {
+          run.disabled = false;
+        }
+      };
+
+      submit.onclick = async () => {
+        if (answered) return;
+        const controls = [run, submit, lang, editor];
+        controls.forEach(el => el.disabled = true);
+        $('feedback').textContent = 'Running your code against the tests...';
+        try {
+          const r = await post('/submit', { question_id: q.id, language: lang.value, code: editor.value });
+          answered = true;
+          score += r.score;
+          renderCodeResult(r, q, lang.value, editor.value);
+          $('next').textContent = index + 1 < questions.length ? 'Next' : 'Finish';
+          $('next').hidden = false;
+        } catch (err) {
+          controls.forEach(el => el.disabled = false);
+          $('feedback').textContent = err.message;
+        }
+      };
+
+      box.append(lang, editor);
+      addNode(box, 'p', 'Try it first (does not count):', 'muted');
+      box.append(stdin, run, submit, output);
+    }
+
+    function renderCodeResult(r, q, language, code) {
+      const box = $('feedback');
+      box.replaceChildren();
+      addNode(box, 'h3', `Tests passed: ${r.passed} of ${r.total}`);
+      let outcome = `Passed ${r.passed} of ${r.total} tests.`;
+      if (r.compile_error) {
+        addNode(box, 'p', 'Your code did not compile:', 'missed');
+        addNode(box, 'pre', r.compile_error);
+        outcome = 'Compile error: ' + r.compile_error.slice(0, 300);
+      }
+      const failing = [];
+      r.results.forEach(t => {
+        const ok = t.verdict === 'passed';
+        const label = verdictText[t.verdict] || t.verdict;
+        addNode(box, 'p', `${ok ? '✓' : '✗'} Test ${t.index}${t.hidden ? ' (hidden)' : ''}: ${label}`, ok ? 'met' : 'missed');
+        if (!ok) failing.push(`test ${t.index}${t.hidden ? ' (hidden)' : ''} ${label}`);
+        if (!ok && !t.hidden) {
+          addNode(box, 'pre', `Input:\n${t.input}\nExpected:\n${t.expected_output}\nYours:\n${t.got}${t.stderr}`);
+        }
+      });
+      if (failing.length) outcome += ' Failing: ' + failing.join('; ') + '.';
+
+      const feedbackBox = document.createElement('div');
+      const ask = document.createElement('button');
+      ask.textContent = 'Ask AI for feedback on my code';
+      ask.onclick = async () => {
+        ask.disabled = true;
+        feedbackBox.textContent = 'Thinking...';
+        try {
+          const f = await post('/code_feedback', { question_id: q.id, language, code, outcome });
+          feedbackBox.textContent = f.feedback;
+        } catch (err) {
+          feedbackBox.textContent = err.message;
+          ask.disabled = false;
+        }
+      };
+      box.append(ask, feedbackBox);
+
+      const details = document.createElement('details');
+      addNode(details, 'summary', 'Show reference solution (Python)');
+      addNode(details, 'pre', r.reference_solution);
+      box.appendChild(details);
     }
 
     $('next').onclick = () => {
