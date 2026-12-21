@@ -11,14 +11,16 @@ from flask import Flask, jsonify, render_template, request  # noqa: E402
 import db  # noqa: E402
 from gemini_client import AIError  # noqa: E402
 from piston_client import LANGUAGES, SandboxError, run_code  # noqa: E402
-from judge import run_tests  # noqa: E402
-from questions import code_review, generate_code, generate_mcqs, generate_written, grade_written  # noqa: E402
+from judge import normalize, run_tests  # noqa: E402
+from questions import (  # noqa: E402
+    code_review, generate_code, generate_mcqs, generate_output, generate_written, grade_written,
+)
 
 MAX_CODE_CHARS = 20_000
 MAX_TOPICS = 5
 DIFFICULTIES = {"easy", "medium", "hard"}
-FORMATS = {"mcq", "written", "code"}
-MAX_CODE_QUESTIONS = 5
+FORMATS = {"mcq", "written", "code", "output"}
+SANDBOX_LIMITS = {"code": 5, "output": 8}  # these formats run code, so keep them small
 MIN_ANSWER_CHARS = 10
 MAX_ANSWER_CHARS = 2000
 
@@ -77,10 +79,10 @@ def generate():
 
     fmt = data.get("format", "mcq")
     if fmt not in FORMATS:
-        return jsonify(error="Format must be mcq, written or code."), 400
+        return jsonify(error="Format must be mcq, written, code or output."), 400
 
-    if fmt == "code" and count > MAX_CODE_QUESTIONS:
-        return jsonify(error=f"Choose between 1 and {MAX_CODE_QUESTIONS} code questions."), 400
+    if fmt in SANDBOX_LIMITS and count > SANDBOX_LIMITS[fmt]:
+        return jsonify(error=f"Choose between 1 and {SANDBOX_LIMITS[fmt]} questions for this format."), 400
 
     # Split the total across topics, one AI call per topic.
     base, extra = divmod(count, len(topics))
@@ -93,7 +95,8 @@ def generate():
             if share == 0:
                 continue
             try:
-                make = {"mcq": generate_mcqs, "written": generate_written, "code": generate_code}[fmt]
+                make = {"mcq": generate_mcqs, "written": generate_written, "code": generate_code,
+                        "output": generate_output}[fmt]
                 generated = make(topic, difficulty, share)
             except (AIError, SandboxError) as exc:
                 warnings.append(str(exc))
@@ -108,6 +111,10 @@ def generate():
                     elif fmt == "written":
                         qid = db.save_written(conn, topic_id, difficulty, q)
                         quiz.append({"id": qid, "topic": topic, "type": "written", "prompt": q["prompt"]})
+                    elif fmt == "output":
+                        qid = db.save_output(conn, topic_id, difficulty, q)
+                        quiz.append({"id": qid, "topic": topic, "type": "output", "prompt": q["prompt"],
+                                     "language": q["language"], "code": q["code"]})
                     else:
                         qid = db.save_code(conn, topic_id, difficulty, q)
                         quiz.append({"id": qid, "topic": topic, "type": "code", "prompt": q["prompt"],
@@ -255,6 +262,33 @@ def code_feedback():
             return jsonify(feedback=code_review(question["prompt"], lang, code, outcome))
         except AIError as exc:
             return jsonify(error=str(exc)), 502
+    finally:
+        conn.close()
+
+
+@app.post("/check_output")
+def check_output():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error="Send a JSON object."), 400
+    qid, text = data.get("question_id"), data.get("response")
+    if isinstance(qid, bool) or not isinstance(qid, int) or not isinstance(text, str):
+        return jsonify(error="Invalid answer."), 400
+    if not text.strip():
+        return jsonify(error="Type what you think it prints."), 400
+    if len(text) > 1000:
+        return jsonify(error="Keep the answer under 1000 characters."), 400
+
+    conn = db.connect()
+    try:
+        question = db.get_question(conn, qid)
+        if question is None or question["type"] != "output":
+            return jsonify(error="Question not found."), 404
+        correct = normalize(text) == normalize(question["answer"])
+        with conn:
+            db.record_attempt(conn, qid, text, 1.0 if correct else 0.0)
+        return jsonify(correct=correct, expected_output=question["answer"],
+                       explanation=question["explanation"] or "")
     finally:
         conn.close()
 

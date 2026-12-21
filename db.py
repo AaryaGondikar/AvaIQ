@@ -48,10 +48,11 @@ def init_db():
     conn = connect()
     with conn:
         conn.executescript(SCHEMA)
-        # Day 2 adds a column. This keeps a database made on day 1 working.
+        # Later days add columns. This keeps a database from an earlier day working.
         columns = [row["name"] for row in conn.execute("PRAGMA table_info(questions)")]
-        if "explanation" not in columns:
-            conn.execute("ALTER TABLE questions ADD COLUMN explanation TEXT")
+        for name in ("explanation", "language", "code"):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE questions ADD COLUMN {name} TEXT")
     conn.close()
 
 
@@ -91,6 +92,15 @@ def save_code(conn, topic_id, difficulty, q):
             (qid, t["input"], t["expected_output"], 0 if i < 2 else 1),
         )
     return qid
+
+
+def save_output(conn, topic_id, difficulty, q):
+    """answer holds the real output from the sandbox, not the AI's guess."""
+    return conn.execute(
+        "INSERT INTO questions (topic_id, type, difficulty, prompt, answer, explanation, language, code) "
+        "VALUES (?, 'output', ?, ?, ?, ?, ?, ?)",
+        (topic_id, difficulty, q["prompt"], q["output"], q["explanation"], q["language"], q["code"]),
+    ).lastrowid
 
 
 def get_tests(conn, question_id):

@@ -1,4 +1,4 @@
-# Practice question app: days 1 to 10
+# Practice question app: days 1 to 12
 
 Type topics you studied, get multiple choice or written answer questions from Gemini, answer them, and see which topics are weakest.
 Written answers are marked by the AI against hidden marking points. The AI only says which points you covered, and the score is worked out by the app.
@@ -25,6 +25,14 @@ Pick **Code question** as the format. The AI writes a problem with test cases an
 The app runs that solution on the tests first and drops the question if they disagree.
 You solve it in C++ or Python. **Run** is free practice, and **Submit for marking** runs your code against all tests (some hidden) and counts once.
 This needs Piston running (`docker compose up -d`, then `python setup_runtimes.py` once).
+
+## Predict the output
+Pick **Predict the output**. The AI writes a short C++ or Python program. You type what it prints.
+The answer is the real output from the sandbox, and the question is dropped if the AI's own prediction disagrees. Needs Piston running.
+
+## Weak topics
+The progress table shows a bar for each topic. A topic needs work after at least 2 answers with a score under 70%.
+**Practice my weakest topics** starts a quiz on up to 3 of them, using the format, difficulty and count currently chosen above.
 
 ## Run the code runner too (day 1)
 ```bash

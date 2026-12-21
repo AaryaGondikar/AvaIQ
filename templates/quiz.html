@@ -14,6 +14,11 @@
     ul.points { padding-left: 1.2rem; }
     pre { background: #f4f4f4; padding: .6rem; border-radius: 6px; white-space: pre-wrap; overflow-x: auto; font-size: 13px; }
     .editor { font-family: monospace; font-size: 14px; }
+    .bar { background: #eee; border-radius: 4px; height: 10px; min-width: 120px; margin-top: .3rem; }
+    .bar > div { height: 10px; border-radius: 4px; }
+    .bar .weak { background: #c33; }
+    .bar .ok { background: #e0a020; }
+    .bar .good { background: #3a9a3a; }
     button { font: inherit; padding: .5rem 1rem; cursor: pointer; }
     .option { display: block; width: 100%; text-align: left; margin: .5rem 0; border: 1px solid #bbb; border-radius: 6px; background: #fff; }
     .option.correct { background: #d8f5d8; border-color: #3a9a3a; }
@@ -43,6 +48,7 @@
         <option value="mcq" selected>Multiple choice</option>
         <option value="written">Written answer</option>
         <option value="code">Code question (max 5, needs Docker running)</option>
+        <option value="output">Predict the output (max 8, needs Docker running)</option>
       </select>
       Questions
       <input id="count" type="number" min="1" max="15" value="5" style="width:4rem">
@@ -71,6 +77,7 @@
       <thead><tr><th>Topic</th><th>Answered</th><th>Correct</th><th>Score</th></tr></thead>
       <tbody id="progress-body"></tbody>
     </table>
+    <p><button id="weak">Practice my weakest topics</button> <span id="weak-msg" class="muted"></span></p>
   </section>
 
   <script>
@@ -89,26 +96,44 @@
       return data;
     }
 
-    $('start').onclick = async () => {
-      $('start').disabled = true;
-      $('setup-msg').textContent = 'Generating questions. This can take 10 to 20 seconds...';
+    // Weak means answered at least twice and scored under 70%. Rows arrive weakest first.
+    function pickWeakTopics(rows) {
+      return rows.filter(r => r.attempted >= 2 && r.percent < 70).slice(0, 3).map(r => r.topic);
+    }
+
+    async function startQuiz(topicsText, messageEl) {
+      const buttons = [$('start'), $('weak')];
+      buttons.forEach(b => b.disabled = true);
+      messageEl.textContent = 'Generating questions. This can take 10 to 20 seconds...';
       try {
         const data = await post('/generate', {
-          topics: $('topics').value,
+          topics: topicsText,
           difficulty: $('difficulty').value,
           format: $('format').value,
           count: Number($('count').value)
         });
         questions = data.questions; index = 0; score = 0;
-        $('setup-msg').textContent = (data.warnings || []).join(' ');
+        messageEl.textContent = (data.warnings || []).join(' ');
         $('setup').hidden = true;
+        $('result').hidden = true;
         $('quiz').hidden = false;
         show();
       } catch (err) {
-        $('setup-msg').textContent = err.message;
+        messageEl.textContent = err.message;
       } finally {
-        $('start').disabled = false;
+        buttons.forEach(b => b.disabled = false);
       }
+    }
+
+    $('start').onclick = () => startQuiz($('topics').value, $('setup-msg'));
+
+    $('weak').onclick = () => {
+      const weak = pickWeakTopics(lastProgress);
+      if (!weak.length) {
+        $('weak-msg').textContent = 'No weak topics yet. Answer at least 2 questions in a topic first.';
+        return;
+      }
+      startQuiz(weak.join('\n'), $('weak-msg'));
     };
 
     function show() {
@@ -127,6 +152,8 @@
         submit.textContent = 'Submit answer';
         submit.onclick = () => submitWritten(area, submit);
         box.append(area, submit);
+      } else if (q.type === 'output') {
+        renderOutput(q, box);
       } else if (q.type === 'code') {
         renderCode(q, box);
       } else {
@@ -326,6 +353,41 @@
       box.appendChild(details);
     }
 
+    function renderOutput(q, box) {
+      addNode(box, 'p', q.language === 'cpp' ? 'C++ program:' : 'Python program:', 'muted');
+      addNode(box, 'pre', q.code);
+      addNode(box, 'p', 'Type exactly what it prints, one line per printed line:', 'muted');
+      const area = document.createElement('textarea');
+      area.rows = 4;
+      area.className = 'editor';
+      area.spellcheck = false;
+      const submit = document.createElement('button');
+      submit.textContent = 'Submit answer';
+      submit.onclick = async () => {
+        if (answered) return;
+        submit.disabled = true;
+        area.disabled = true;
+        try {
+          const r = await post('/check_output', { question_id: q.id, response: area.value });
+          answered = true;
+          if (r.correct) score++;
+          const out = $('feedback');
+          out.replaceChildren();
+          addNode(out, 'h3', r.correct ? 'Correct.' : 'Not quite.', r.correct ? 'met' : 'missed');
+          addNode(out, 'p', 'It prints:', 'muted');
+          addNode(out, 'pre', r.expected_output);
+          if (r.explanation) addNode(out, 'p', 'Explanation (written by the AI): ' + r.explanation);
+          $('next').textContent = index + 1 < questions.length ? 'Next' : 'Finish';
+          $('next').hidden = false;
+        } catch (err) {
+          submit.disabled = false;
+          area.disabled = false;
+          $('feedback').textContent = err.message;
+        }
+      };
+      box.append(area, submit);
+    }
+
     $('next').onclick = () => {
       index++;
       if (index < questions.length) { show(); return; }
@@ -337,17 +399,23 @@
 
     $('again').onclick = () => { $('result').hidden = true; $('setup').hidden = false; };
 
+    let lastProgress = [];
+
     async function loadProgress() {
-      const rows = await (await fetch('/progress')).json();
+      lastProgress = await (await fetch('/progress')).json();
+      const weak = pickWeakTopics(lastProgress);
       const body = $('progress-body');
       body.replaceChildren();
-      rows.forEach(row => {
+      lastProgress.forEach(row => {
         const tr = document.createElement('tr');
-        [row.topic, row.attempted, row.correct, row.percent + '%'].forEach(value => {
-          const td = document.createElement('td');
-          td.textContent = value;
-          tr.appendChild(td);
-        });
+        const topicLabel = weak.includes(row.topic) ? row.topic + ' (needs work)' : row.topic;
+        [topicLabel, row.attempted, row.correct].forEach(value => addNode(tr, 'td', value));
+        const cell = addNode(tr, 'td', row.percent + '%');
+        const bar = addNode(cell, 'div', '', 'bar');
+        const fill = document.createElement('div');
+        fill.className = row.percent < 50 ? 'weak' : row.percent < 75 ? 'ok' : 'good';
+        fill.style.width = row.percent + '%';
+        bar.appendChild(fill);
         body.appendChild(tr);
       });
     }
