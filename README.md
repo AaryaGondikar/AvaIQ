@@ -53,3 +53,8 @@ Then open http://127.0.0.1:5000/code.
 
 Your free-tier prompts may be used by Google to improve its products, so do not type personal information as topics.
 Keep this on your own computer: there is no login or rate limit yet.
+
+## Keyboard shortcuts (day 13)
+- Multiple choice: press 1-4 to answer, Enter on "Next question" to continue.
+- Written and predict-the-output answers: Ctrl+Enter submits.
+- Code editor: Tab inserts 4 spaces (Esc then Tab leaves the editor), Ctrl+Enter runs the code.
